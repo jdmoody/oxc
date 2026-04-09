@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     ops::{Deref, DerefMut},
+    path::Path,
 };
 
 use rustc_hash::FxHashSet;
@@ -14,6 +15,12 @@ use super::external_plugins::{ExternalPluginEntry, external_plugins_schema};
 // nominal wrapper required to add JsonSchema impl
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct OxlintOverrides(Vec<OxlintOverride>);
+
+impl OxlintOverrides {
+    pub fn new(overrides: Vec<OxlintOverride>) -> Self {
+        Self(overrides)
+    }
+}
 
 impl Deref for OxlintOverrides {
     type Target = Vec<OxlintOverride>;
@@ -152,6 +159,53 @@ impl GlobSet {
     pub fn is_match(&self, path: &str) -> bool {
         self.0.iter().any(|glob| fast_glob::glob_match(glob, path))
     }
+
+    /// Rebase glob patterns from one config directory to another.
+    ///
+    /// When a child config extends a parent, the parent's override `files` patterns
+    /// are relative to the parent's directory. After merging, the patterns are matched
+    /// against paths relative to the child's directory. This method adjusts the patterns
+    /// by prepending the relative path from the child directory to the parent directory.
+    ///
+    /// For example, if the parent is at the repo root and the child is at
+    /// `packages/rpc/cache/`, a parent pattern like `packages/rpc/cache/src/**/*.ts`
+    /// is rebased to `src/**/*.ts` (since file paths will be relative to the child dir).
+    pub fn rebase(&self, from_dir: &Path, to_dir: &Path) -> Self {
+        if from_dir == to_dir {
+            return self.clone();
+        }
+
+        let patterns = self.0.iter().map(|pattern| {
+            // Only rebase patterns that contain path separators (directory-qualified patterns).
+            // Recursive patterns like `**/*.ts` work the same regardless of base directory.
+            if !pattern.contains('/') {
+                return pattern.clone();
+            }
+
+            // Try to strip the to_dir prefix from the pattern.
+            // e.g. pattern = "packages/rpc/cache/src/**/*.ts", to_dir relative to from_dir = "packages/rpc/cache"
+            // Result: "src/**/*.ts"
+            if let Ok(relative_to) = to_dir.strip_prefix(from_dir) {
+                let prefix = relative_to.to_string_lossy();
+                let prefix_with_slash = format!("{prefix}/");
+                if let Some(stripped) = pattern.strip_prefix(&prefix_with_slash) {
+                    return stripped.to_owned();
+                }
+            }
+
+            // Try the reverse: prepend the from_dir relative path.
+            // e.g. pattern = "src/**/*.ts", from_dir relative to to_dir = "../.."
+            // This case handles parent patterns that are relative and need path prefixing.
+            if let Ok(relative_from) = from_dir.strip_prefix(to_dir) {
+                let prefix = relative_from.to_string_lossy();
+                return format!("{prefix}/{pattern}");
+            }
+
+            pattern.clone()
+        }).collect::<Vec<_>>();
+
+        Self(patterns)
+    }
 }
 
 #[cfg(test)]
@@ -283,5 +337,52 @@ mod test {
         let env = &config.env.unwrap();
         assert!(env.contains("es2022"));
         assert!(!env.contains("es2023"));
+    }
+
+    #[test]
+    fn test_globset_rebase_parent_to_child() {
+        // Parent config at repo root has pattern "packages/rpc/cache/src/**/*.ts"
+        // Child config is at "packages/rpc/cache/"
+        // After rebase, pattern should become "src/**/*.ts"
+        let glob = GlobSet::new(vec!["packages/rpc/cache/src/**/*.ts"]);
+        let from_dir = Path::new("/repo");
+        let to_dir = Path::new("/repo/packages/rpc/cache");
+        let rebased = glob.rebase(from_dir, to_dir);
+        assert!(rebased.is_match("src/foo.ts"));
+        assert!(rebased.is_match("src/nested/bar.ts"));
+        assert!(!rebased.is_match("other/foo.ts"));
+    }
+
+    #[test]
+    fn test_globset_rebase_child_to_parent() {
+        // Child config has pattern "src/**/*.ts"
+        // Parent config is at repo root, child at "packages/rpc/cache/"
+        // After rebase, pattern should become "packages/rpc/cache/src/**/*.ts"
+        let glob = GlobSet::new(vec!["src/**/*.ts"]);
+        let from_dir = Path::new("/repo/packages/rpc/cache");
+        let to_dir = Path::new("/repo");
+        let rebased = glob.rebase(from_dir, to_dir);
+        assert!(rebased.is_match("packages/rpc/cache/src/foo.ts"));
+        assert!(!rebased.is_match("src/foo.ts"));
+    }
+
+    #[test]
+    fn test_globset_rebase_same_dir() {
+        let glob = GlobSet::new(vec!["src/**/*.ts"]);
+        let dir = Path::new("/repo");
+        let rebased = glob.rebase(dir, dir);
+        assert!(rebased.is_match("src/foo.ts"));
+    }
+
+    #[test]
+    fn test_globset_rebase_preserves_recursive_patterns() {
+        // Patterns without path separators should not be modified
+        let glob = GlobSet::new(vec!["*.ts"]);
+        let from_dir = Path::new("/repo");
+        let to_dir = Path::new("/repo/packages/foo");
+        let rebased = glob.rebase(from_dir, to_dir);
+        // "*.ts" becomes "**/*.ts" via GlobSet::new, and has no path separator
+        // before the **, so it should still match recursively
+        assert!(rebased.is_match("src/foo.ts"));
     }
 }

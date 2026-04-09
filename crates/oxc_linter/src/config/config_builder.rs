@@ -1543,6 +1543,54 @@ mod test {
     }
 
     #[test]
+    fn test_extends_overrides_dir_pattern_rebased_to_child() {
+        // Regression test: when a child config extends a parent, the parent's override
+        // `files` patterns must be rebased to the child's directory. Without rebasing,
+        // a parent pattern like "nested_child/src/**/*.ts" would fail to match
+        // "src/foo.ts" (the path relative to the child config's directory).
+
+        // Load the child config which extends the parent
+        let child_oxlintrc = Oxlintrc::from_file(&PathBuf::from(
+            "fixtures/extends_config/overrides/nested_child/child_extends_parent.json",
+        ))
+        .unwrap();
+
+        let mut external_plugin_store = ExternalPluginStore::default();
+        let builder = ConfigStoreBuilder::from_oxlintrc(
+            false,
+            child_oxlintrc,
+            None,
+            &mut external_plugin_store,
+            None,
+        )
+        .unwrap();
+
+        let config = builder.build(&mut external_plugin_store).unwrap();
+
+        // The parent's override disables no-const-assign for "nested_child/src/**/*.ts".
+        // From the child's perspective, the file path is "src/foo.ts".
+        // After rebasing, the pattern should match and the rule should be disabled.
+        let resolved = config.apply_overrides(Path::new("src/foo.ts"));
+        let no_const_assign_rule =
+            resolved.rules.iter().find(|(rule, _)| rule.name() == "no-const-assign");
+
+        assert!(
+            no_const_assign_rule.is_none(),
+            "no-const-assign should be disabled by the parent's rebased override pattern"
+        );
+
+        // A file outside the override pattern should still have the rule enabled
+        let resolved = config.apply_overrides(Path::new("other/foo.ts"));
+        let no_const_assign_rule =
+            resolved.rules.iter().find(|(rule, _)| rule.name() == "no-const-assign");
+
+        assert!(
+            no_const_assign_rule.is_some(),
+            "no-const-assign should still be enabled for files outside the override pattern"
+        );
+    }
+
+    #[test]
     fn test_unknown_builtin_rule_errors_in_root_config() {
         let oxlintrc: Oxlintrc = serde_json::from_str(
             r#"

@@ -379,7 +379,24 @@ impl Oxlintrc {
         let env = self.env.clone();
         let globals = self.globals.clone();
 
-        let mut overrides = other.overrides;
+        // Rebase the parent's override `files` patterns to be relative to the child's
+        // config directory. Without this, patterns like "packages/foo/src/**/*.ts" from a
+        // root config would fail to match when resolved relative to "packages/foo/".
+        let self_dir = normalize_path(self.path.parent().unwrap_or(Path::new("")));
+        let other_dir = normalize_path(other.path.parent().unwrap_or(Path::new("")));
+        let self_dir = self_dir.as_path();
+        let other_dir = other_dir.as_path();
+        let mut overrides = OxlintOverrides::new(
+            other
+                .overrides
+                .iter()
+                .map(|o| {
+                    let mut rebased = o.clone();
+                    rebased.files = o.files.rebase(other_dir, self_dir);
+                    rebased
+                })
+                .collect(),
+        );
         overrides.extend(self.overrides.clone());
 
         let plugins = match (self.plugins, other.plugins) {
@@ -449,6 +466,25 @@ impl Oxlintrc {
             config.set_config_dir(config_dir);
         }
     }
+}
+
+/// Normalize a path by resolving `.` and `..` components without touching the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                if matches!(components.last(), Some(std::path::Component::Normal(_))) {
+                    components.pop();
+                } else {
+                    components.push(component);
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => components.push(component),
+        }
+    }
+    components.iter().collect()
 }
 
 fn is_json_ext(ext: &str) -> bool {
@@ -809,5 +845,31 @@ mod test {
         for entry in override_plugins {
             assert_eq!(entry.config_dir, new_config_dir);
         }
+    }
+
+    #[test]
+    fn test_merge_rebases_override_files_patterns() {
+        // Simulates: child at packages/rpc/cache/.oxlintrc.json extends root .oxlintrc.json
+        // Root has override: files: ["packages/rpc/cache/src/**/*.ts"]
+        // After merge, child's config should match "src/foo.ts" (relative to child dir)
+        let mut child: Oxlintrc = serde_json::from_value(json!({})).unwrap();
+        child.path = PathBuf::from("/repo/packages/rpc/cache/.oxlintrc.json");
+
+        let mut parent: Oxlintrc = serde_json::from_value(json!({
+            "overrides": [{
+                "files": ["packages/rpc/cache/src/**/*.ts"],
+                "rules": { "no-console": "off" }
+            }]
+        }))
+        .unwrap();
+        parent.path = PathBuf::from("/repo/.oxlintrc.json");
+
+        let merged = child.merge(parent);
+
+        // The override's files pattern should now match paths relative to the child dir
+        assert_eq!(merged.overrides.len(), 1);
+        assert!(merged.overrides[0].files.is_match("src/foo.ts"));
+        assert!(merged.overrides[0].files.is_match("src/nested/bar.ts"));
+        assert!(!merged.overrides[0].files.is_match("packages/rpc/cache/src/foo.ts"));
     }
 }

@@ -1,0 +1,13 @@
+{
+  "rules": {
+    "no-const-assign": "error"
+  },
+  "overrides": [
+    {
+      "files": ["nested_child/src/**/*.ts"],
+      "rules": {
+        "no-const-assign": "off"
+      }
+    }
+  ]
+}
